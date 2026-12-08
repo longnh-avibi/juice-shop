@@ -8,6 +8,11 @@ on:
     branches:
       - feat/cicd-security-pipeline
   workflow_dispatch:
+    inputs:
+      gitleaks_baseline:
+        description: Compare Git history with the approved Gitleaks baseline
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -133,10 +138,11 @@ jobs:
           fetch-depth: 0
 
       - name: Load config & prepare report directory
+        id: prepare_reports
         run: |
           grep -v '^#' .security/versions.env | grep -v '^$' >> "$GITHUB_ENV"
-          mkdir -p security-reports
-          chmod 0777 security-reports
+          report_dir=$(mktemp -d "$RUNNER_TEMP/layer1-reports.XXXXXX")
+          echo "REPORT_DIR=$report_dir" >> "$GITHUB_ENV"
 
       - name: "Layer 1A: Scan Git commits for secrets (Gitleaks)"
         id: gitleaks
@@ -146,46 +152,92 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.sha }}
+          USE_GITLEAKS_BASELINE: ${{ inputs.gitleaks_baseline }}
+          GITLEAKS_BASELINE_JSON: ${{ inputs.gitleaks_baseline && secrets.GITLEAKS_BASELINE_JSON || '' }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ]; then
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            git cat-file -e "${PR_BASE}^{commit}"
+            git cat-file -e "${PR_HEAD}^{commit}"
             LOG_RANGE="${PR_BASE}..${PR_HEAD}"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            git cat-file -e "${PUSH_AFTER}^{commit}"
             LOG_RANGE="${PUSH_BEFORE}..${PUSH_AFTER}"
           else
-            LOG_RANGE="HEAD~1..HEAD"
+            LOG_RANGE="HEAD"
           fi
-          echo "Scanning Git commit range: ${LOG_RANGE}"
+          echo "Scanning Git commits: $LOG_RANGE"
+          echo "log_range=$LOG_RANGE" >> "$GITHUB_OUTPUT"
 
-          set +e
+          scratch_dir=$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")
+          trap 'rm -f -- "$scratch_dir"/{baseline.json,raw.json,stderr.log,report.json}; rmdir -- "$scratch_dir"' EXIT
+          baseline_args=()
+          if [[ "$USE_GITLEAKS_BASELINE" == "true" ]]; then
+            if ! jq -e 'type == "array" and all(.[]; .Secret == "REDACTED" and (.Match | type) == "string")' \
+              >/dev/null <<< "$GITLEAKS_BASELINE_JSON"; then
+              echo "::error::Gitleaks baseline is missing or invalid. Configure the GITLEAKS_BASELINE_JSON secret."
+              exit 1
+            fi
+            printf '%s\n' "$GITLEAKS_BASELINE_JSON" > "$scratch_dir/baseline.json"
+            baseline_args=(--baseline-path=/out/baseline.json)
+          fi
+          unset GITLEAKS_BASELINE_JSON
+
+          gl_rc=0
           docker run --rm \
             -v "$PWD:/repo:ro" \
-            -v "$PWD/security-reports:/out:rw" \
+            -v "$scratch_dir:/out:rw" \
             -w /repo \
             "$GITLEAKS_IMAGE" git /repo \
-            --log-opts="${LOG_RANGE}" \
-            --redact \
+            --log-opts="$LOG_RANGE" \
+            "${baseline_args[@]}" \
+            --redact=100 \
+            --exit-code=10 \
             --no-banner \
             --report-format=json \
-            --report-path=/out/gitleaks-raw.json
-          gl_rc=$?
-          set -e
+            --report-path=/out/raw.json 2> "$scratch_dir/stderr.log" || gl_rc=$?
+          cat "$scratch_dir/stderr.log" >&2
 
-          if [ -s security-reports/gitleaks-raw.json ]; then
-            jq 'map(del(.Secret, .Match, .Line))' \
-              security-reports/gitleaks-raw.json > security-reports/gitleaks-report.json
-          else
-            echo '[]' > security-reports/gitleaks-report.json
+          if [[ "$USE_GITLEAKS_BASELINE" == "true" ]] && grep -qF 'Could not load baseline.' "$scratch_dir/stderr.log"; then
+            gl_rc=1
           fi
-          rm -f security-reports/gitleaks-raw.json
+          echo "exit_code=$gl_rc" >> "$GITHUB_OUTPUT"
+          if [[ "$gl_rc" != 0 && "$gl_rc" != 10 ]]; then
+            echo "::error::Gitleaks did not complete successfully (exit $gl_rc)."
+            exit 1
+          fi
 
-          leak_count=$(jq 'length' security-reports/gitleaks-report.json)
-          {
-            echo "exit_code=$gl_rc"
-            echo "leak_count=$leak_count"
-            echo "log_range=$LOG_RANGE"
-          } >> "$GITHUB_OUTPUT"   
+          jq -e 'if type == "array" and all(.[]; type == "object")
+                 then map(del(.Secret, .Match, .Line))
+                 else error("Expected a Gitleaks findings array") end' \
+            "$scratch_dir/raw.json" > "$scratch_dir/report.json"
+          leak_count=$(jq 'length' "$scratch_dir/report.json")
+          mv -- "$scratch_dir/report.json" "$REPORT_DIR/gitleaks-report.json"
+          echo "leak_count=$leak_count" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js for Trivy FS lockfiles
+        id: trivy_node
+        if: ${{ !cancelled() && steps.prepare_reports.outcome == 'success' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Prepare npm lockfiles for Trivy FS
+        id: npm_lockfiles
+        if: ${{ !cancelled() && steps.trivy_node.outcome == 'success' }}
+        run: |
+          npm install --package-lock-only --package-lock=true --ignore-scripts --no-audit --no-fund
+          (
+            cd frontend
+            npm install --package-lock-only --package-lock=true --ignore-scripts --no-audit --no-fund
+          )
+          test -s package-lock.json
+          test -s frontend/package-lock.json
+
       - name: "Layer 1B & 1C: Scan Dependencies (Trivy FS) & Dockerfile (Trivy Config)"
         id: trivy_source
+        if: ${{ !cancelled() && steps.prepare_reports.outcome == 'success' }}
+        env:
+          NPM_LOCKFILES_READY: ${{ steps.npm_lockfiles.outcome == 'success' }}
         run: |
           docker volume create "$TRIVY_CACHE_VOLUME" >/dev/null
 
@@ -194,37 +246,57 @@ jobs:
             IGNORE_FLAG=(--ignorefile /src/.trivyignore)
           fi
 
-          set +e
-          docker run --rm \
-            -v "${TRIVY_CACHE_VOLUME}:/root/.cache" \
-            -v "$PWD:/src:ro" \
-            -v "$PWD/security-reports:/out:rw" \
-            "$TRIVY_IMAGE" fs /src \
-            --scanners vuln \
-            --severity "$LAYER1_TRIVY_SEVERITY" \
-            --no-progress \
-            "${IGNORE_FLAG[@]}" \
-            --format json \
-            --output /out/trivy-fs-report.json \
-            --exit-code "$LAYER1_TRIVY_EXIT_CODE"
-          fs_rc=$?
+          fs_rc=0
+          if [[ "$NPM_LOCKFILES_READY" == "true" ]]; then
+            docker run --rm \
+              -v "${TRIVY_CACHE_VOLUME}:/root/.cache" \
+              -v "$PWD:/src:ro" \
+              -v "$REPORT_DIR:/out:rw" \
+              "$TRIVY_IMAGE" fs /src \
+              --scanners vuln \
+              --severity "$LAYER1_TRIVY_SEVERITY" \
+              --list-all-pkgs \
+              --no-progress \
+              "${IGNORE_FLAG[@]}" \
+              --format json \
+              --output /out/trivy-fs-report.json \
+              --exit-code "$LAYER1_TRIVY_EXIT_CODE" || fs_rc=$?
+          fi
 
+          cfg_rc=0
           docker run --rm \
             -v "${TRIVY_CACHE_VOLUME}:/root/.cache" \
             -v "$PWD:/src:ro" \
-            -v "$PWD/security-reports:/out:rw" \
+            -v "$REPORT_DIR:/out:rw" \
             "$TRIVY_IMAGE" config /src \
             --severity "$LAYER1_TRIVY_SEVERITY" \
             "${IGNORE_FLAG[@]}" \
             --format json \
             --output /out/trivy-config-report.json \
-            --exit-code "$LAYER1_TRIVY_EXIT_CODE"
-          cfg_rc=$?
-          set -e
+            --exit-code "$LAYER1_TRIVY_EXIT_CODE" || cfg_rc=$?
 
-          fs_crit=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' security-reports/trivy-fs-report.json)
-          fs_high=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length' security-reports/trivy-fs-report.json)
-          cfg_fail=$(jq '[.Results[]?.Misconfigurations[]? | select(.Status=="FAIL")] | length' security-reports/trivy-config-report.json)
+          fs_crit=N/A
+          fs_high=N/A
+          fs_report="$REPORT_DIR/trivy-fs-report.json"
+          if [[ -s "$fs_report" ]] && jq -e '
+            (["package-lock.json", "frontend/package-lock.json"] -
+              [.Results[]? | select(.Type == "npm" and ((.Packages // []) | length > 0)) | .Target]) | length == 0
+          ' "$fs_report" >/dev/null; then
+            fs_crit=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "$fs_report")
+            fs_high=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity == "HIGH")] | length' "$fs_report")
+          elif [[ "$fs_rc" == 0 ]]; then
+            echo "::error::Trivy FS report does not confirm a scan of both npm lockfiles."
+            fs_rc=1
+          fi
+
+          cfg_fail=N/A
+          cfg_report="$REPORT_DIR/trivy-config-report.json"
+          if [[ -s "$cfg_report" ]] && jq -e '(.Results | type) == "array" and (.Results | length) > 0' "$cfg_report" >/dev/null; then
+            cfg_fail=$(jq '[.Results[].Misconfigurations[]? | select(.Status == "FAIL")] | length' "$cfg_report")
+          elif [[ "$cfg_rc" == 0 ]]; then
+            echo "::error::Trivy Config report does not contain scan targets."
+            cfg_rc=1
+          fi
 
           {
             echo "fs_rc=$fs_rc"
@@ -232,18 +304,36 @@ jobs:
             echo "fs_crit=$fs_crit"
             echo "fs_high=$fs_high"
             echo "cfg_fail=$cfg_fail"
-          } >> "$GITHUB_OUTPUT" 
+          } >> "$GITHUB_OUTPUT"
+
       - name: "Upload Layer 1 Reports (JSON Artifacts)"
-        if: always()
+        if: ${{ always() && steps.prepare_reports.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: layer1-source-reports
           path: |
-            security-reports/gitleaks-report.json
-            security-reports/trivy-fs-report.json
-            security-reports/trivy-config-report.json
+            ${{ env.REPORT_DIR }}/gitleaks-report.json
+            ${{ env.REPORT_DIR }}/trivy-fs-report.json
+            ${{ env.REPORT_DIR }}/trivy-config-report.json
           retention-days: 30
           if-no-files-found: error
+
+      - name: Verify all three Layer 1 reports
+        if: ${{ always() && steps.prepare_reports.outcome == 'success' }}
+        run: |
+          status=0
+          if ! jq -e 'type == "array" and all(.[]; type == "object" and (has("Secret") or has("Match") or has("Line") | not))' \
+            "$REPORT_DIR/gitleaks-report.json" >/dev/null; then
+            echo "::error::gitleaks-report.json is missing, invalid, or contains unfiltered fields."
+            status=1
+          fi
+          for report in trivy-fs-report.json trivy-config-report.json; do
+            if ! jq -e 'type == "object" and (.SchemaVersion | type) == "number"' "$REPORT_DIR/$report" >/dev/null; then
+              echo "::error::$report is missing or invalid."
+              status=1
+            fi
+          done
+          exit "$status"
 
       - name: "Publish Summary & Enforce Layer 1 Security Gate"
         if: always()
@@ -262,17 +352,20 @@ jobs:
             echo ""
             echo "| Thành phần kiểm tra | Phạm vi / Đối tượng | Kết quả phát hiện | Chính sách Gate |"
             echo "|---|---|---|---|"
-            echo "| **Gitleaks (Secret)** | Commit \`${GL_RANGE}\` | \`${GL_CNT}\` bí mật (đã xóa khóa gốc) | **Chặn cứng** (exit \`${GL_RC}\`) |"
-            echo "| **Trivy FS (SCA)** | Lockfile thư viện | \`${FS_CRIT}\` CRITICAL · \`${FS_HIGH}\` HIGH | Xuất báo cáo (exit \`${FS_RC}\`) |"
-            echo "| **Trivy Config (IaC)** | \`Dockerfile\` & cấu hình | \`${CFG_FAIL}\` cảnh báo cấu hình | Xuất báo cáo (exit \`${CFG_RC}\`) |"
+            echo "| **Gitleaks (Secret)** | Commit \`${GL_RANGE:-N/A}\` | \`${GL_CNT:-N/A}\` phát hiện | **Chặn cứng** (exit \`${GL_RC:-N/A}\`) |"
+            echo "| **Trivy FS (SCA)** | Lockfile thư viện | \`${FS_CRIT:-N/A}\` CRITICAL · \`${FS_HIGH:-N/A}\` HIGH | Xuất báo cáo (exit \`${FS_RC:-N/A}\`) |"
+            echo "| **Trivy Config (IaC)** | \`Dockerfile\` & cấu hình | \`${CFG_FAIL:-N/A}\` cảnh báo cấu hình | Xuất báo cáo (exit \`${CFG_RC:-N/A}\`) |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "${GL_RC:-1}" -ne 0 ]; then
+          if [[ "$GL_RC" == 10 && -n "$GL_CNT" ]]; then
             echo "::error::CỔNG CHẶN LỚP 1: Phát hiện ${GL_CNT} bí mật trong dải commit ${GL_RANGE}. Xem layer1-source-reports."
+            exit 1
+          elif [[ "$GL_RC" != 0 || -z "$GL_CNT" ]]; then
+            echo "::error::CỔNG CHẶN LỚP 1: Gitleaks gặp lỗi quét hoặc lỗi báo cáo (exit ${GL_RC:-N/A})."
             exit 1
           fi
 
           if [ "${FS_RC:-1}" -ne 0 ] || [ "${CFG_RC:-1}" -ne 0 ]; then
             echo "::error::CỔNG CHẶN LỚP 1: Lỗi vận hành hoặc vượt ngưỡng Trivy FS/Config (fs=${FS_RC}, config=${CFG_RC})."
             exit 1
-          fi  
+          fi
