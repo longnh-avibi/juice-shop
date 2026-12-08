@@ -1,0 +1,120 @@
+name: "CI/CD Security Scan Pipeline (3 Layers)"
+
+on:
+  push:
+    branches:
+      - feat/cicd-security-pipeline
+  pull_request:
+    branches:
+      - feat/cicd-security-pipeline
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ============================================================================
+  # BUỔI 1: KHUNG PIPELINE TỔNG & KIỂM TRA SẴN SÀNG HẠ TẦNG / CÔNG CỤ / APP ĐÍCH
+  # (Các job Lớp 1, Lớp 2, Lớp 3 sẽ được ghép nối tiếp vào khung này ở Buổi 2-4)
+  # ============================================================================
+  day1-preflight-skeleton:
+    name: "Preflight: Verify Scanners, Cache Volume & Target App (HTTP 200)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository config & OpenAPI spec
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Load pinned versions from .security/versions.env
+        run: |
+          grep -v '^#' .security/versions.env | grep -v '^$' >> "$GITHUB_ENV"
+
+      - name: Pull & verify 03 security scanner images
+        id: tools
+        run: |
+          t0=$(date +%s)
+          docker pull "$GITLEAKS_IMAGE"
+          docker pull "$TRIVY_IMAGE"
+          docker pull "$ZAP_IMAGE"
+
+          gl_ver=$(docker run --rm "$GITLEAKS_IMAGE" version)
+          tr_ver=$(docker run --rm "$TRIVY_IMAGE" --version | head -n 1)
+          zap_ver=$(docker run --rm "$ZAP_IMAGE" zap.sh -version | tail -n 1)
+
+          gl_digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$GITLEAKS_IMAGE")
+          tr_digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$TRIVY_IMAGE")
+          zap_digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$ZAP_IMAGE")
+          t1=$(date +%s)
+
+          {
+            echo "gl_ver=$gl_ver"
+            echo "tr_ver=$tr_ver"
+            echo "zap_ver=$zap_ver"
+            echo "gl_digest=$gl_digest"
+            echo "tr_digest=$tr_digest"
+            echo "zap_digest=$zap_digest"
+            echo "pull_sec=$((t1 - t0))"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Initialize & verify Docker Named Volume (trivy-cache)
+        id: cache_vol
+        run: |
+          docker volume create "$TRIVY_CACHE_VOLUME" >/dev/null
+          docker run --rm -v "${TRIVY_CACHE_VOLUME}:/root/.cache" --entrypoint sh "$TRIVY_IMAGE" \
+            -c 'echo "ok" > /root/.cache/.write-test && test -s /root/.cache/.write-test && rm -f /root/.cache/.write-test'
+          echo "vol_status=OK (read/write verified)" >> "$GITHUB_OUTPUT"
+
+      - name: Start target service container & verify HTTP 200 readiness
+        id: target_app
+        run: |
+          t0=$(date +%s)
+          docker pull "$APP_IMAGE"
+          docker run -d --name juice-uat-check -p 127.0.0.1:3000:3000 "$APP_IMAGE"
+          trap 'docker rm -f juice-uat-check >/dev/null 2>&1 || true' EXIT
+
+          health_code="000"
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "${UAT_URL}${UAT_HEALTH_PATH}" || true)
+            if [ "$code" = "200" ]; then
+              health_code="$code"
+              echo "Target service ready at attempt ${attempt} (HTTP ${code})"
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$health_code" != "200" ]; then
+            docker logs --tail 40 juice-uat-check || true
+            echo "::error::Target service did not return HTTP 200 at ${UAT_URL}${UAT_HEALTH_PATH}"
+            exit 1
+          fi
+
+          root_code=$(curl -s -o /dev/null -w "%{http_code}" "${UAT_URL}/")
+          [ "$root_code" = "200" ]
+          test -s swagger.yml
+          t1=$(date +%s)
+
+          {
+            echo "health_code=$health_code"
+            echo "root_code=$root_code"
+            echo "app_sec=$((t1 - t0))"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish Day 1 Verification Summary
+        run: |
+          {
+            echo "### Nghiệm thu Buổi 1 — Khung Pipeline & Kiểm tra Sẵn sàng"
+            echo ""
+            echo "| Hạng mục kiểm tra | Giá trị ghi nhận | Trạng thái |"
+            echo "|---|---|---|"
+            echo "| **Lớp 1 — Gitleaks** | \`${{ steps.tools.outputs.gl_ver }}\`<br>\`${{ steps.tools.outputs.gl_digest }}\` | Đạt |"
+            echo "| **Lớp 1 & 2 — Trivy** | \`${{ steps.tools.outputs.tr_ver }}\`<br>\`${{ steps.tools.outputs.tr_digest }}\` | Đạt |"
+            echo "| **Lớp 3 — OWASP ZAP** | \`${{ steps.tools.outputs.zap_ver }}\`<br>\`${{ steps.tools.outputs.zap_digest }}\` | Đạt |"
+            echo "| **Docker Named Volume** | \`${TRIVY_CACHE_VOLUME}\` — ${{ steps.cache_vol.outputs.vol_status }} | Đạt |"
+            echo "| **Dịch vụ đích (Web \`/\`)** | \`${UAT_URL}/\` → HTTP \`${{ steps.target_app.outputs.root_code }}\` | Đạt |"
+            echo "| **Dịch vụ đích (Health API)** | \`${UAT_URL}${UAT_HEALTH_PATH}\` → HTTP \`${{ steps.target_app.outputs.health_code }}\` | Đạt |"
+            echo "| **Đặc tả OpenAPI** | \`swagger.yml\` tồn tại và khác rỗng | Đạt |"
+            echo "| **Thời gian tải công cụ / khởi động App** | Công cụ: \`${{ steps.tools.outputs.pull_sec }}s\` · App UAT: \`${{ steps.target_app.outputs.app_sec }}s\` | Đạt |"
+          } >> "$GITHUB_STEP_SUMMARY"
