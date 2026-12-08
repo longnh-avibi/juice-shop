@@ -215,7 +215,6 @@ jobs:
             -v "$PWD/security-reports:/out:rw" \
             "$TRIVY_IMAGE" config /src \
             --severity "$LAYER1_TRIVY_SEVERITY" \
-            --no-progress \
             "${IGNORE_FLAG[@]}" \
             --format json \
             --output /out/trivy-config-report.json \
