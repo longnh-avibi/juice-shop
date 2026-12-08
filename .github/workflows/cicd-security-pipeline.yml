@@ -118,3 +118,162 @@ jobs:
             echo "| **Đặc tả OpenAPI** | \`swagger.yml\` tồn tại và khác rỗng | Đạt |"
             echo "| **Thời gian tải công cụ / khởi động App** | Công cụ: \`${{ steps.tools.outputs.pull_sec }}s\` · App UAT: \`${{ steps.target_app.outputs.app_sec }}s\` | Đạt |"
           } >> "$GITHUB_STEP_SUMMARY"
+  # ===========================================================================
+  # Lớp 1: QUÉT LỖI MÃ NGUỒN, LỊCH SỬ GIT VÀ CẤU HÌNH DOCKERFILE
+  # ===========================================================================
+  layer1-source-scan:
+    name: "Layer 1: Source Code, Git History & Dockerfile Scan Config"
+    needs: day1-preflight-skeleton
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Git history for commit-range scanning
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Load config & prepare report directory
+        run: |
+          grep -v '^#' .security/versions.env | grep -v '^$' >> "$GITHUB_ENV"
+          mkdir -p security-reports
+          chmod 0777 security-reports
+
+      - name: "Layer 1A: Scan Git commits for secrets (Gitleaks)"
+        id: gitleaks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE" ]; then
+            LOG_RANGE="${PR_BASE}..${PR_HEAD}"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            LOG_RANGE="${PUSH_BEFORE}..${PUSH_AFTER}"
+          else
+            LOG_RANGE="HEAD~1..HEAD"
+          fi
+          echo "Scanning Git commit range: ${LOG_RANGE}"
+
+          set +e
+          docker run --rm \
+            -v "$PWD:/repo:ro" \
+            -v "$PWD/security-reports:/out:rw" \
+            -w /repo \
+            "$GITLEAKS_IMAGE" git /repo \
+            --log-opts="${LOG_RANGE}" \
+            --redact \
+            --no-banner \
+            --report-format=json \
+            --report-path=/out/gitleaks-raw.json
+          gl_rc=$?
+          set -e
+
+          if [ -s security-reports/gitleaks-raw.json ]; then
+            jq 'map(del(.Secret, .Match, .Line))' \
+              security-reports/gitleaks-raw.json > security-reports/gitleaks-report.json
+          else
+            echo '[]' > security-reports/gitleaks-report.json
+          fi
+          rm -f security-reports/gitleaks-raw.json
+
+          leak_count=$(jq 'length' security-reports/gitleaks-report.json)
+          {
+            echo "exit_code=$gl_rc"
+            echo "leak_count=$leak_count"
+            echo "log_range=$LOG_RANGE"
+          } >> "$GITHUB_OUTPUT"   
+      - name: "Layer 1B & 1C: Scan Dependencies (Trivy FS) & Dockerfile (Trivy Config)"
+        id: trivy_source
+        run: |
+          docker volume create "$TRIVY_CACHE_VOLUME" >/dev/null
+
+          IGNORE_FLAG=()
+          if [ -f .trivyignore ]; then
+            IGNORE_FLAG=(--ignorefile /src/.trivyignore)
+          fi
+
+          set +e
+          docker run --rm \
+            -v "${TRIVY_CACHE_VOLUME}:/root/.cache" \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/security-reports:/out:rw" \
+            "$TRIVY_IMAGE" fs /src \
+            --scanners vuln \
+            --severity "$LAYER1_TRIVY_SEVERITY" \
+            --no-progress \
+            "${IGNORE_FLAG[@]}" \
+            --format json \
+            --output /out/trivy-fs-report.json \
+            --exit-code "$LAYER1_TRIVY_EXIT_CODE"
+          fs_rc=$?
+
+          docker run --rm \
+            -v "${TRIVY_CACHE_VOLUME}:/root/.cache" \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/security-reports:/out:rw" \
+            "$TRIVY_IMAGE" config /src \
+            --severity "$LAYER1_TRIVY_SEVERITY" \
+            --no-progress \
+            "${IGNORE_FLAG[@]}" \
+            --format json \
+            --output /out/trivy-config-report.json \
+            --exit-code "$LAYER1_TRIVY_EXIT_CODE"
+          cfg_rc=$?
+          set -e
+
+          fs_crit=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' security-reports/trivy-fs-report.json)
+          fs_high=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length' security-reports/trivy-fs-report.json)
+          cfg_fail=$(jq '[.Results[]?.Misconfigurations[]? | select(.Status=="FAIL")] | length' security-reports/trivy-config-report.json)
+
+          {
+            echo "fs_rc=$fs_rc"
+            echo "cfg_rc=$cfg_rc"
+            echo "fs_crit=$fs_crit"
+            echo "fs_high=$fs_high"
+            echo "cfg_fail=$cfg_fail"
+          } >> "$GITHUB_OUTPUT" 
+      - name: "Upload Layer 1 Reports (JSON Artifacts)"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: layer1-source-reports
+          path: |
+            security-reports/gitleaks-report.json
+            security-reports/trivy-fs-report.json
+            security-reports/trivy-config-report.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: "Publish Summary & Enforce Layer 1 Security Gate"
+        if: always()
+        env:
+          GL_RC: ${{ steps.gitleaks.outputs.exit_code }}
+          GL_CNT: ${{ steps.gitleaks.outputs.leak_count }}
+          GL_RANGE: ${{ steps.gitleaks.outputs.log_range }}
+          FS_RC: ${{ steps.trivy_source.outputs.fs_rc }}
+          CFG_RC: ${{ steps.trivy_source.outputs.cfg_rc }}
+          FS_CRIT: ${{ steps.trivy_source.outputs.fs_crit }}
+          FS_HIGH: ${{ steps.trivy_source.outputs.fs_high }}
+          CFG_FAIL: ${{ steps.trivy_source.outputs.cfg_fail }}
+        run: |
+          {
+            echo "### Kết quả Lớp 1 — Quét Mã nguồn, Lịch sử Git & Cấu hình"
+            echo ""
+            echo "| Thành phần kiểm tra | Phạm vi / Đối tượng | Kết quả phát hiện | Chính sách Gate |"
+            echo "|---|---|---|---|"
+            echo "| **Gitleaks (Secret)** | Commit \`${GL_RANGE}\` | \`${GL_CNT}\` bí mật (đã xóa khóa gốc) | **Chặn cứng** (exit \`${GL_RC}\`) |"
+            echo "| **Trivy FS (SCA)** | Lockfile thư viện | \`${FS_CRIT}\` CRITICAL · \`${FS_HIGH}\` HIGH | Xuất báo cáo (exit \`${FS_RC}\`) |"
+            echo "| **Trivy Config (IaC)** | \`Dockerfile\` & cấu hình | \`${CFG_FAIL}\` cảnh báo cấu hình | Xuất báo cáo (exit \`${CFG_RC}\`) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${GL_RC:-1}" -ne 0 ]; then
+            echo "::error::CỔNG CHẶN LỚP 1: Phát hiện ${GL_CNT} bí mật trong dải commit ${GL_RANGE}. Xem layer1-source-reports."
+            exit 1
+          fi
+
+          if [ "${FS_RC:-1}" -ne 0 ] || [ "${CFG_RC:-1}" -ne 0 ]; then
+            echo "::error::CỔNG CHẶN LỚP 1: Lỗi vận hành hoặc vượt ngưỡng Trivy FS/Config (fs=${FS_RC}, config=${CFG_RC})."
+            exit 1
+          fi  
