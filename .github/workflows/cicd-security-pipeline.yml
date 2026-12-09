@@ -402,6 +402,8 @@ jobs:
     needs: layer1-source-scan
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      image_id: ${{ steps.trivy_image.outputs.image_id }}
     steps:
       - name: Checkout repository at current commit
         uses: actions/checkout@v4
@@ -610,3 +612,261 @@ jobs:
               exit 1
               ;;
           esac
+
+  # ===========================================================================
+  # LỚP 3: QUÉT BẢO MẬT THỤ ĐỘNG WEBSITE / API TRÊN MÔI TRƯỜNG UAT (OWASP ZAP)
+  # ===========================================================================
+  layer3-uat-zap-scan:
+    name: "Layer 3: UAT Passive Web/API Security Scan (OWASP ZAP)"
+    needs: layer2-image-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout security config & OpenAPI specification
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /.security/
+            /swagger.yml
+          sparse-checkout-cone-mode: false
+
+      - name: Load Layer 3 configuration
+        run: |
+          grep -E '^(APP_IMAGE|ZAP_IMAGE|UAT_URL|UAT_HEALTH_PATH|LAYER2_IMAGE_SOURCE|LAYER3_TARGET_MODE|LAYER3_SCAN_MODE|LAYER3_OPENAPI_SPEC)=' \
+            .security/versions.env >> "$GITHUB_ENV"
+
+      - name: Prepare isolated ZAP workdir
+        id: prepare_layer3
+        shell: bash
+        run: |
+          if [[ "$LAYER3_TARGET_MODE" != local-container ]]; then
+            echo "::error::LAYER3_TARGET_MODE must be local-container."
+            exit 1
+          fi
+          if [[ "$LAYER2_IMAGE_SOURCE" != prebuilt ]]; then
+            echo "::error::Layer 3 requires prebuilt mode until the built image can be transferred from Layer 2."
+            exit 1
+          fi
+          if [[ "$LAYER3_SCAN_MODE" != web && "$LAYER3_SCAN_MODE" != openapi ]]; then
+            echo "::error::LAYER3_SCAN_MODE must be web or openapi."
+            exit 1
+          fi
+
+          report_dir=$(mktemp -d "$RUNNER_TEMP/layer3-reports.XXXXXX")
+          chmod 0770 "$report_dir"
+          sudo chown "1000:$(id -g)" "$report_dir"
+
+          if [[ "$LAYER3_SCAN_MODE" == openapi ]]; then
+            if [[ ! -s "$LAYER3_OPENAPI_SPEC" ]]; then
+              echo "::error::OpenAPI specification is missing or empty: $LAYER3_OPENAPI_SPEC"
+              exit 1
+            fi
+            install -m 0644 -- "$LAYER3_OPENAPI_SPEC" "$report_dir/openapi-spec.yml"
+          fi
+
+          {
+            echo "REPORT_DIR=$report_dir"
+            echo "UAT_NETWORK=juice-uat-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "UAT_CONTAINER=juice-uat-target-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "ZAP_TARGET_URL=http://juice-uat-target:3000"
+          } >> "$GITHUB_ENV"
+
+      - name: Start UAT and verify HTTP readiness
+        id: uat_ready
+        shell: bash
+        env:
+          SCANNED_IMAGE_ID: ${{ needs.layer2-image-scan.outputs.image_id }}
+        run: |
+          if [[ "$UAT_URL" != 'http://127.0.0.1:3000' || "$UAT_HEALTH_PATH" != /* ]]; then
+            echo "::error::Local UAT requires http://127.0.0.1:3000 and a health path beginning with '/'."
+            exit 1
+          fi
+          if [[ ! "$APP_IMAGE" =~ @sha256:[a-f0-9]{64}$ || ! "$SCANNED_IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::UAT requires a digest-pinned APP_IMAGE and a valid ImageID from Layer 2."
+            exit 1
+          fi
+
+          docker pull "$APP_IMAGE"
+          image_id=$(docker image inspect --format='{{.Id}}' "$APP_IMAGE")
+          if [[ "$image_id" != "$SCANNED_IMAGE_ID" ]]; then
+            echo "::error::UAT ImageID differs from the image scanned in Layer 2."
+            exit 1
+          fi
+
+          docker network create "$UAT_NETWORK" >/dev/null
+          echo "network_created=true" >> "$GITHUB_OUTPUT"
+          docker run -d --name "$UAT_CONTAINER" \
+            --network "$UAT_NETWORK" --network-alias juice-uat-target \
+            -p 127.0.0.1:3000:3000 "$image_id"
+
+          curl_flags=(--silent --output /dev/null --write-out '%{http_code}' --noproxy '*' --connect-timeout 2 --max-time 5)
+          for attempt in $(seq 1 30); do
+            health_code=$(curl "${curl_flags[@]}" "${UAT_URL}${UAT_HEALTH_PATH}" || true)
+            root_code=$(curl "${curl_flags[@]}" "${UAT_URL}/" || true)
+            if [[ "$health_code" == 200 && "$root_code" == 200 ]]; then
+              echo "UAT ready after $attempt attempt(s). Health and root returned HTTP 200."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          docker logs --tail 50 "$UAT_CONTAINER" || true
+          echo "::error::UAT readiness failed (health=${health_code:-000}, root=${root_code:-000})."
+          exit 1
+
+      - name: Run passive ZAP baseline and check UAT after scan
+        id: zap_scan
+        shell: bash
+        run: |
+          if [[ "$LAYER3_SCAN_MODE" != web ]]; then
+            echo "::error::OpenAPI scanning requires a read-only API scope. Use web mode with the current specification."
+            exit 1
+          fi
+          if [[ "$ZAP_TARGET_URL" != 'http://juice-uat-target:3000' ]]; then
+            echo "::error::ZAP baseline requires the local UAT container as its target."
+            exit 1
+          fi
+
+          zap_rc=0
+          docker run --rm \
+            --network "$UAT_NETWORK" \
+            -v "$REPORT_DIR:/zap/wrk:rw" \
+            "$ZAP_IMAGE" zap-baseline.py \
+            -t "$ZAP_TARGET_URL" \
+            -m 1 -T 5 \
+            -z "-silent -config spider.postform=false -config spider.processform=false" \
+            -r zap-baseline-report.html \
+            -J zap-baseline-report.json || zap_rc=$?
+          echo "zap_rc=$zap_rc" >> "$GITHUB_OUTPUT"
+
+          curl_flags=(--silent --output /dev/null --write-out '%{http_code}' --noproxy '*' --connect-timeout 2 --max-time 5)
+          post_health=$(curl "${curl_flags[@]}" "${UAT_URL}${UAT_HEALTH_PATH}" || true)
+          post_root=$(curl "${curl_flags[@]}" "${UAT_URL}/" || true)
+          {
+            echo "post_health=${post_health:-000}"
+            echo "post_root=${post_root:-000}"
+          } >> "$GITHUB_OUTPUT"
+
+          html_report="$REPORT_DIR/zap-baseline-report.html"
+          json_report="$REPORT_DIR/zap-baseline-report.json"
+          if [[ ! -s "$html_report" || ! -s "$json_report" ]]; then
+            echo "::error::ZAP did not produce both HTML and JSON reports."
+            exit 1
+          fi
+          if ! grep -iq '<html[[:space:]>]' "$html_report"; then
+            echo "::error::ZAP HTML report is invalid."
+            exit 1
+          fi
+
+          if ! counts=$(jq -esr --arg target "$ZAP_TARGET_URL" '
+            if length != 1 then error("Expected exactly one ZAP JSON report") else .[0] end
+            | if type != "object" or (.site | type) != "array" or (.site | length) == 0 then
+                error("Expected at least one ZAP report site")
+              elif any(.site[]; ((.["@name"] | tostring | rtrimstr("/")) != $target)) then
+                error("ZAP report contains a site outside the UAT origin")
+              elif any(.site[]; ((.alerts // []) | type) != "array") then
+                error("Expected ZAP alerts to be arrays when present")
+              else .site end
+            | [.[].alerts[]?] as $alerts
+            | if any($alerts[]; (.riskcode | tostring) as $risk | (["0", "1", "2", "3"] | index($risk)) == null) then
+                error("Unexpected ZAP alert risk code")
+              else
+                [$alerts[].instances[]?.uri // empty] | unique as $uris
+                | if any($uris[]; . != $target and (startswith($target + "/") or startswith($target + "?") | not)) then
+                    error("ZAP report contains an alert URI outside the UAT origin")
+                  else
+                    [
+                      ([$alerts[] | select((.riskcode | tostring) == "3")] | length),
+                      ([$alerts[] | select((.riskcode | tostring) == "2")] | length),
+                      ([$alerts[] | select((.riskcode | tostring) == "1")] | length),
+                      ([$alerts[] | select((.riskcode | tostring) == "0")] | length),
+                      ($uris | length)
+                    ] | @tsv
+                  end
+              end
+          ' "$json_report"); then
+            echo "::error::ZAP JSON report failed schema or UAT scope validation."
+            exit 1
+          fi
+
+          read -r zap_high zap_med zap_low zap_info zap_uris <<< "$counts"
+          {
+            echo "zap_high=$zap_high"
+            echo "zap_med=$zap_med"
+            echo "zap_low=$zap_low"
+            echo "zap_info=$zap_info"
+            echo "zap_uris=$zap_uris"
+            echo "reports_valid=true"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Stop UAT and remove Docker network
+        if: ${{ always() && steps.uat_ready.outputs.network_created == 'true' }}
+        shell: bash
+        run: |
+          if docker container inspect "$UAT_CONTAINER" >/dev/null 2>&1; then
+            docker rm -f "$UAT_CONTAINER" >/dev/null
+          fi
+          docker network rm "$UAT_NETWORK" >/dev/null
+
+      - name: Upload Layer 3 ZAP reports
+        if: ${{ always() && steps.zap_scan.outputs.reports_valid == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: layer3-uat-zap-reports
+          path: |
+            ${{ env.REPORT_DIR }}/zap-baseline-report.html
+            ${{ env.REPORT_DIR }}/zap-baseline-report.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish summary and enforce Layer 3 gate
+        if: always()
+        shell: bash
+        env:
+          ZAP_RC: ${{ steps.zap_scan.outputs.zap_rc }}
+          POST_HEALTH: ${{ steps.zap_scan.outputs.post_health }}
+          POST_ROOT: ${{ steps.zap_scan.outputs.post_root }}
+          REPORTS_VALID: ${{ steps.zap_scan.outputs.reports_valid }}
+          ZAP_HIGH: ${{ steps.zap_scan.outputs.zap_high }}
+          ZAP_MED: ${{ steps.zap_scan.outputs.zap_med }}
+          ZAP_LOW: ${{ steps.zap_scan.outputs.zap_low }}
+          ZAP_INFO: ${{ steps.zap_scan.outputs.zap_info }}
+          ZAP_URIS: ${{ steps.zap_scan.outputs.zap_uris }}
+        run: |
+          {
+            echo "### Kết quả Lớp 3 — ZAP Baseline trên UAT"
+            echo ""
+            echo "| Thuộc tính | Giá trị |"
+            echo "|---|---|"
+            echo "| Chế độ và mục tiêu | \`${LAYER3_SCAN_MODE:-N/A}\` → \`${ZAP_TARGET_URL:-N/A}\` |"
+            echo "| HTTP sau quét | Health: \`${POST_HEALTH:-N/A}\` · Trang gốc: \`${POST_ROOT:-N/A}\` |"
+            echo "| Mã thoát ZAP | \`${ZAP_RC:-N/A}\` |"
+            echo "| HTML và JSON đã xác thực | \`${REPORTS_VALID:-false}\` |"
+            echo "| Cảnh báo theo mức độ | High: \`${ZAP_HIGH:-N/A}\` · Medium: \`${ZAP_MED:-N/A}\` · Low: \`${ZAP_LOW:-N/A}\` · Info: \`${ZAP_INFO:-N/A}\` |"
+            echo "| Số URI có cảnh báo | \`${ZAP_URIS:-N/A}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          gate_rc=0
+          if [[ "$REPORTS_VALID" != true ]]; then
+            echo "::error::LỚP 3: Thiếu báo cáo ZAP hợp lệ cho UAT."
+            gate_rc=1
+          fi
+          if [[ "$POST_HEALTH" != 200 || "$POST_ROOT" != 200 ]]; then
+            echo "::error::LỚP 3: UAT chưa xác nhận HTTP 200 sau quét (health=${POST_HEALTH:-N/A}, root=${POST_ROOT:-N/A})."
+            gate_rc=1
+          fi
+
+          case "$ZAP_RC" in
+            0) ;;
+            1)
+              echo "::warning::LỚP 3: ZAP báo FAIL; CI đang ở chế độ chỉ báo cáo."
+              ;;
+            2)
+              echo "::warning::LỚP 3: ZAP báo WARN; CI đang ở chế độ chỉ báo cáo."
+              ;;
+            *)
+              echo "::error::LỚP 3: Phiên chạy ZAP gặp lỗi hoặc chưa chạy (exit ${ZAP_RC:-N/A})."
+              gate_rc=1
+              ;;
+          esac
+          exit "$gate_rc"
