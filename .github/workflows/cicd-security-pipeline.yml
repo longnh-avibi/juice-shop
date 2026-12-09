@@ -142,10 +142,12 @@ jobs:
         run: |
           grep -v '^#' .security/versions.env | grep -v '^$' >> "$GITHUB_ENV"
           report_dir=$(mktemp -d "$RUNNER_TEMP/layer1-reports.XXXXXX")
+          chmod 0777 "$report_dir"
           echo "REPORT_DIR=$report_dir" >> "$GITHUB_ENV"
 
       - name: "Layer 1A: Scan Git commits for secrets (Gitleaks)"
         id: gitleaks
+        shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -155,29 +157,41 @@ jobs:
           USE_GITLEAKS_BASELINE: ${{ inputs.gitleaks_baseline }}
           GITLEAKS_BASELINE_JSON: ${{ inputs.gitleaks_baseline && secrets.GITLEAKS_BASELINE_JSON || '' }}
         run: |
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+          if [[ "$USE_GITLEAKS_BASELINE" == "true" ]]; then
+            LOG_RANGE="HEAD"
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
             git cat-file -e "${PR_BASE}^{commit}"
             git cat-file -e "${PR_HEAD}^{commit}"
             LOG_RANGE="${PR_BASE}..${PR_HEAD}"
           elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
             git cat-file -e "${PUSH_AFTER}^{commit}"
             LOG_RANGE="${PUSH_BEFORE}..${PUSH_AFTER}"
+          elif git cat-file -e 'HEAD~1^{commit}' 2>/dev/null; then
+            LOG_RANGE="HEAD~1..HEAD"
           else
-            LOG_RANGE="HEAD"
+            LOG_RANGE="--max-count=1 HEAD"
           fi
           echo "Scanning Git commits: $LOG_RANGE"
           echo "log_range=$LOG_RANGE" >> "$GITHUB_OUTPUT"
 
           scratch_dir=$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")
+          chmod 0777 "$scratch_dir"
           trap 'rm -f -- "$scratch_dir"/{baseline.json,raw.json,stderr.log,report.json}; rmdir -- "$scratch_dir"' EXIT
           baseline_args=()
           if [[ "$USE_GITLEAKS_BASELINE" == "true" ]]; then
-            if ! jq -e 'type == "array" and all(.[]; .Secret == "REDACTED" and (.Match | type) == "string")' \
-              >/dev/null <<< "$GITLEAKS_BASELINE_JSON"; then
-              echo "::error::Gitleaks baseline is missing or invalid. Configure the GITLEAKS_BASELINE_JSON secret."
+            if [[ "$GITLEAKS_BASELINE_JSON" =~ ^[[:space:]]*\[ ]]; then
+              printf '%s\n' "$GITLEAKS_BASELINE_JSON" > "$scratch_dir/baseline.json"
+            elif ! printf '%s' "$GITLEAKS_BASELINE_JSON" | base64 --decode 2>/dev/null | gzip -dc 2>/dev/null > "$scratch_dir/baseline.json"; then
+              echo "::error::GITLEAKS_BASELINE_JSON must contain a JSON array or a base64-encoded gzip file."
               exit 1
             fi
-            printf '%s\n' "$GITLEAKS_BASELINE_JSON" > "$scratch_dir/baseline.json"
+
+            if ! jq -es 'length == 1 and (.[0] | type == "array" and
+              all(.[]; type == "object" and .Secret == "REDACTED" and (.Match | type) == "string"))' \
+              "$scratch_dir/baseline.json" >/dev/null 2>&1; then
+              echo "::error::GITLEAKS_BASELINE_JSON must contain a valid redacted Gitleaks report."
+              exit 1
+            fi
             baseline_args=(--baseline-path=/out/baseline.json)
           fi
           unset GITLEAKS_BASELINE_JSON
