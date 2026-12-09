@@ -3,10 +3,22 @@ name: "CI/CD Security Scan Pipeline (3 Layers)"
 on:
   push:
     branches:
-      - feat/cicd-security-pipeline
+      - "feat/**"
+      - "benchmark/**"
+      - develop
+      - dev
+      - "release/**"
+      - main
+      - master
   pull_request:
     branches:
-      - feat/cicd-security-pipeline
+      - "feat/**"
+      - "benchmark/**"
+      - develop
+      - dev
+      - "release/**"
+      - main
+      - master
   workflow_dispatch:
     inputs:
       gitleaks_baseline:
@@ -19,8 +31,7 @@ permissions:
 
 jobs:
   # ============================================================================
-  # BUỔI 1: KHUNG PIPELINE TỔNG & KIỂM TRA SẴN SÀNG HẠ TẦNG / CÔNG CỤ / APP ĐÍCH
-  # (Các job Lớp 1, Lớp 2, Lớp 3 sẽ được ghép nối tiếp vào khung này ở Buổi 2-4)
+  # KHUNG PIPELINE TỔNG & KIỂM TRA SẴN SÀNG HẠ TẦNG / CÔNG CỤ / APP ĐÍCH
   # ============================================================================
   day1-preflight-skeleton:
     name: "Preflight: Verify Scanners, Cache Volume & Target App (HTTP 200)"
@@ -383,3 +394,219 @@ jobs:
             echo "::error::CỔNG CHẶN LỚP 1: Lỗi vận hành hoặc vượt ngưỡng Trivy FS/Config (fs=${FS_RC}, config=${CFG_RC})."
             exit 1
           fi
+  # ===========================================================================
+  # LỚP 2: QUÉT LỖ HỔNG CVE TRÊN CONTAINER IMAGE & PHÂN TẦNG CỔNG CHẶN
+  # ===========================================================================
+  layer2-image-scan:
+    name: "Layer 2: Container Image CVE Scan & Tiered Gate"
+    needs: layer1-source-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository at current commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Load config, prepare isolated dirs & resolve branch policy
+        id: prepare_layer2
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          grep -v '^#' .security/versions.env | grep -v '^$' >> "$GITHUB_ENV"
+
+          report_dir=$(mktemp -d "$RUNNER_TEMP/layer2-reports.XXXXXX")
+          chmod 0777 "$report_dir"
+          echo "REPORT_DIR=$report_dir" >> "$GITHUB_ENV"
+
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_REF" ]]; then
+            target_branch="$BASE_REF"
+          else
+            target_branch="$REF_NAME"
+          fi
+
+          case "$target_branch" in
+            main|master|release/*)
+              gate_policy="block-high-critical"
+              ;;
+            develop|dev)
+              gate_policy="block-critical"
+              ;;
+            *)
+              gate_policy="report-only"
+              ;;
+          esac
+
+          echo "Target branch: ${target_branch} -> Layer 2 policy: ${gate_policy}"
+          {
+            echo "TARGET_BRANCH=$target_branch"
+            echo "GATE_POLICY=$gate_policy"
+          } >> "$GITHUB_ENV"
+
+      - name: "Layer 2: Export image and run Trivy scan"
+        id: trivy_image
+        shell: bash
+        run: |
+          case "$LAYER2_IMAGE_SOURCE" in
+            build)
+              scan_ref="juice-shop-ci:$GITHUB_SHA"
+              docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$scan_ref" .
+              ;;
+            prebuilt)
+              scan_ref="$APP_IMAGE"
+              if [[ ! "$scan_ref" =~ @sha256:[a-f0-9]{64}$ ]]; then
+                echo "::error::APP_IMAGE must be pinned to a SHA-256 digest for the prebuilt scan."
+                exit 1
+              fi
+              docker pull "$scan_ref"
+              ;;
+            *)
+              echo "::error::LAYER2_IMAGE_SOURCE must be build or prebuilt."
+              exit 1
+              ;;
+          esac
+
+          image_id=$(docker image inspect --format='{{.Id}}' "$scan_ref")
+          if [[ ! "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Docker did not return a valid image ID."
+            exit 1
+          fi
+          {
+            echo "scan_ref=$scan_ref"
+            echo "image_id=$image_id"
+          } >> "$GITHUB_OUTPUT"
+
+          image_dir=$(mktemp -d "$RUNNER_TEMP/layer2-image.XXXXXX")
+          raw_report="$REPORT_DIR/trivy-image-report.tmp"
+          trap 'rm -f -- "$image_dir/image.tar" "$raw_report"; rmdir -- "$image_dir"' EXIT
+          docker save --output "$image_dir/image.tar" "$image_id"
+          docker volume create "$TRIVY_CACHE_VOLUME" >/dev/null
+
+          ignore_mount=()
+          ignore_args=()
+          if [[ -f .trivyignore ]]; then
+            ignore_mount=(-v "$PWD/.trivyignore:/trivyignore:ro")
+            ignore_args=(--ignorefile /trivyignore)
+          fi
+
+          docker run --rm \
+            -v "${TRIVY_CACHE_VOLUME}:/root/.cache" \
+            -v "$image_dir:/image:ro" \
+            -v "$REPORT_DIR:/out:rw" \
+            "${ignore_mount[@]}" \
+            "$TRIVY_IMAGE" image \
+            --input /image/image.tar \
+            --scanners vuln \
+            --pkg-types os,library \
+            --severity HIGH,CRITICAL \
+            --list-all-pkgs \
+            --no-progress \
+            "${ignore_args[@]}" \
+            --format json \
+            --output /out/trivy-image-report.tmp \
+            --exit-code 0
+
+          if ! counts=$(jq -esr --arg image_id "$image_id" '
+            def has_packages($class):
+              any(.Results[]; .Class == $class and
+                ((.Packages | type) == "array") and (.Packages | length > 0));
+            if length != 1 then error("Expected exactly one JSON report") else .[0] end
+            | if .SchemaVersion != 2 or .ArtifactType != "container_image" or .Metadata.ImageID != $image_id then
+                error("Unexpected report schema, artifact type or image ID")
+              elif (.Results | type) != "array" then
+                error("Expected a scan results array")
+              elif (has_packages("os-pkgs") and has_packages("lang-pkgs") | not) then
+                error("Expected package inventories for both the OS and application libraries")
+              elif (all(.Results[]; ((.Vulnerabilities // []) | type) == "array") | not) then
+                error("Expected vulnerabilities to be arrays when present")
+              else
+                .Results as $results
+                | [$results[].Vulnerabilities[]?] as $findings
+                | [
+                    ([$findings[] | select(.Severity == "CRITICAL")] | length),
+                    ([$findings[] | select(.Severity == "HIGH")] | length),
+                    ([$results[] | select(.Class == "os-pkgs") | .Vulnerabilities[]?] | length),
+                    ([$results[] | select(.Class == "lang-pkgs") | .Vulnerabilities[]?] | length)
+                  ] | @tsv
+              end
+          ' "$raw_report"); then
+            echo "::error::Cannot verify the Trivy report for image $image_id."
+            exit 1
+          fi
+
+          read -r img_crit img_high os_cnt lang_cnt <<< "$counts"
+          mv -- "$raw_report" "$REPORT_DIR/trivy-image-report.json"
+          {
+            echo "img_crit=$img_crit"
+            echo "img_high=$img_high"
+            echo "os_cnt=$os_cnt"
+            echo "lang_cnt=$lang_cnt"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Layer 2 image report
+        if: ${{ always() && steps.trivy_image.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: layer2-image-report
+          path: ${{ env.REPORT_DIR }}/trivy-image-report.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish summary and enforce Layer 2 gate
+        if: always()
+        shell: bash
+        env:
+          SCAN_OUTCOME: ${{ steps.trivy_image.outcome }}
+          SCAN_REF: ${{ steps.trivy_image.outputs.scan_ref }}
+          IMAGE_ID: ${{ steps.trivy_image.outputs.image_id }}
+          IMG_CRIT: ${{ steps.trivy_image.outputs.img_crit }}
+          IMG_HIGH: ${{ steps.trivy_image.outputs.img_high }}
+          OS_CNT: ${{ steps.trivy_image.outputs.os_cnt }}
+          LANG_CNT: ${{ steps.trivy_image.outputs.lang_cnt }}
+        run: |
+          {
+            echo "### Kết quả Lớp 2 — Quét CVE Container Image"
+            echo ""
+            echo "| Thuộc tính | Giá trị |"
+            echo "|---|---|"
+            echo "| Image | \`${SCAN_REF:-N/A}\` |"
+            echo "| ImageID | \`${IMAGE_ID:-N/A}\` |"
+            echo "| Nhánh đích và chính sách | \`${TARGET_BRANCH:-N/A}\` → \`${GATE_POLICY:-N/A}\` |"
+            echo "| Phát hiện theo mức độ | \`${IMG_CRIT:-N/A}\` CRITICAL · \`${IMG_HIGH:-N/A}\` HIGH |"
+            echo "| Phát hiện theo nhóm | Hệ điều hành: \`${OS_CNT:-N/A}\` · Thư viện: \`${LANG_CNT:-N/A}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$SCAN_OUTCOME" != success || ! "$IMG_CRIT" =~ ^[0-9]+$ || ! "$IMG_HIGH" =~ ^[0-9]+$ ]]; then
+            echo "::error::CỔNG CHẶN LỚP 2: Quét image thất bại hoặc báo cáo chưa được xác thực."
+            exit 1
+          fi
+
+          case "$GATE_POLICY" in
+            block-high-critical)
+              if (( IMG_CRIT > 0 || IMG_HIGH > 0 )); then
+                echo "::error::LỚP 2 ($TARGET_BRANCH): Chặn do có $IMG_CRIT CRITICAL và $IMG_HIGH HIGH."
+                exit 1
+              fi
+              ;;
+            block-critical)
+              if (( IMG_CRIT > 0 )); then
+                echo "::error::LỚP 2 ($TARGET_BRANCH): Chặn do có $IMG_CRIT CRITICAL."
+                exit 1
+              fi
+              if (( IMG_HIGH > 0 )); then
+                echo "::warning::LỚP 2 ($TARGET_BRANCH): Ghi nhận $IMG_HIGH HIGH."
+              fi
+              ;;
+            report-only)
+              if (( IMG_CRIT > 0 || IMG_HIGH > 0 )); then
+                echo "::warning::LỚP 2 ($TARGET_BRANCH): Ghi nhận $IMG_CRIT CRITICAL và $IMG_HIGH HIGH. Xem layer2-image-report."
+              fi
+              ;;
+            *)
+              echo "::error::Không xác định được chính sách cổng chặn Lớp 2."
+              exit 1
+              ;;
+          esac
