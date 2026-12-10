@@ -1,0 +1,19 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "OWASP Juice Shop UAT Read-Only API Scope",
+    "version": "17.1.1",
+    "description": "Approved read-only GET endpoints for passive OpenAPI verification on UAT."
+  },
+  "servers": [{ "url": "http://juice-uat-target:3000" }],
+  "paths": {
+    "/rest/admin/application-version": {
+      "get": {
+        "operationId": "getApplicationVersion",
+        "responses": {
+          "200": { "description": "Application version metadata" }
+        }
+      }
+    }
+  }
+}
