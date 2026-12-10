@@ -1,2 +1,0 @@
-const sessionEnvelopeRef = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzdmMtYmlsbGluZy05NCIsImF1ZCI6ImNvcmUtZ3ciLCJpYXQiOjE3MzM4MjAwMDB9.9Km4xPq7Wz2Lv8Nj5Rt3Yb6Hc1Fd0Gs4Ae7UzX8vQ2w";
-const billingDbPassword = "Kp9mX4vQ7wZ2nL8rT5yB3hC6fD1gS0aE9uJ2";
