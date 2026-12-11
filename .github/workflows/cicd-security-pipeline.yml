@@ -258,6 +258,29 @@ jobs:
           test -s package-lock.json
           test -s frontend/package-lock.json
 
+      - name: Benchmark restore Trivy cache
+        id: trivy_bench_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/trivy-cache-benchmark.tar
+          key: trivy-benchmark-l1-${{ runner.os }}-${{ github.run_id }}
+
+      - name: Benchmark initialize Docker cache volume
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.trivy_bench_cache.outputs.cache-hit }}
+        run: |
+          docker volume create "$TRIVY_CACHE_VOLUME" >/dev/null
+          cache_dir=$(docker volume inspect --format '{{.Mountpoint}}' "$TRIVY_CACHE_VOLUME")
+          if [[ "$CACHE_HIT" == true ]]; then
+            sudo tar -xf "$RUNNER_TEMP/trivy-cache-benchmark.tar" -C "$cache_dir"
+            echo 'Trivy benchmark cache: HIT'
+            sudo sha256sum "$cache_dir/trivy/db/trivy.db"
+          else
+            [[ -z "$(sudo ls -A "$cache_dir")" ]]
+            echo 'Trivy benchmark cache: MISS (empty Docker volume)'
+          fi
+
       - name: "Layer 1B & 1C: Scan Dependencies (Trivy FS) & Dockerfile (Trivy Config)"
         id: trivy_source
         if: ${{ !cancelled() && steps.prepare_reports.outcome == 'success' }}
@@ -330,6 +353,28 @@ jobs:
             echo "fs_high=$fs_high"
             echo "cfg_fail=$cfg_fail"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Benchmark fingerprint Trivy DB
+        if: ${{ !cancelled() && steps.trivy_source.outcome == 'success' }}
+        shell: bash
+        run: |
+          cache_dir=$(docker volume inspect --format '{{.Mountpoint}}' "$TRIVY_CACHE_VOLUME")
+          sudo sha256sum "$cache_dir/trivy/db/trivy.db"
+
+      - name: Benchmark export Trivy cache
+        if: ${{ !cancelled() && steps.trivy_source.outcome == 'success' && steps.trivy_bench_cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          cache_dir=$(docker volume inspect --format '{{.Mountpoint}}' "$TRIVY_CACHE_VOLUME")
+          sudo tar -C "$cache_dir" -cf "$RUNNER_TEMP/trivy-cache-benchmark.tar" trivy
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/trivy-cache-benchmark.tar"
+
+      - name: Benchmark save Trivy cache
+        if: ${{ !cancelled() && steps.trivy_source.outcome == 'success' && steps.trivy_bench_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/trivy-cache-benchmark.tar
+          key: ${{ steps.trivy_bench_cache.outputs.cache-primary-key }}
 
       - name: "Upload Layer 1 Reports (JSON Artifacts)"
         if: ${{ always() && steps.prepare_reports.outcome == 'success' }}
@@ -448,6 +493,29 @@ jobs:
             echo "GATE_POLICY=$gate_policy"
           } >> "$GITHUB_ENV"
 
+      - name: Benchmark restore Trivy cache
+        id: trivy_bench_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/trivy-cache-benchmark.tar
+          key: trivy-benchmark-l2-${{ runner.os }}-${{ github.run_id }}
+
+      - name: Benchmark initialize Docker cache volume
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.trivy_bench_cache.outputs.cache-hit }}
+        run: |
+          docker volume create "$TRIVY_CACHE_VOLUME" >/dev/null
+          cache_dir=$(docker volume inspect --format '{{.Mountpoint}}' "$TRIVY_CACHE_VOLUME")
+          if [[ "$CACHE_HIT" == true ]]; then
+            sudo tar -xf "$RUNNER_TEMP/trivy-cache-benchmark.tar" -C "$cache_dir"
+            echo 'Trivy benchmark cache: HIT'
+            sudo sha256sum "$cache_dir/trivy/db/trivy.db"
+          else
+            [[ -z "$(sudo ls -A "$cache_dir")" ]]
+            echo 'Trivy benchmark cache: MISS (empty Docker volume)'
+          fi
+
       - name: "Layer 2: Export image and run Trivy scan"
         id: trivy_image
         shell: bash
@@ -547,6 +615,28 @@ jobs:
             echo "os_cnt=$os_cnt"
             echo "lang_cnt=$lang_cnt"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Benchmark fingerprint Trivy DB
+        if: ${{ !cancelled() && steps.trivy_image.outcome == 'success' }}
+        shell: bash
+        run: |
+          cache_dir=$(docker volume inspect --format '{{.Mountpoint}}' "$TRIVY_CACHE_VOLUME")
+          sudo sha256sum "$cache_dir/trivy/db/trivy.db"
+
+      - name: Benchmark export Trivy cache
+        if: ${{ !cancelled() && steps.trivy_image.outcome == 'success' && steps.trivy_bench_cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          cache_dir=$(docker volume inspect --format '{{.Mountpoint}}' "$TRIVY_CACHE_VOLUME")
+          sudo tar -C "$cache_dir" -cf "$RUNNER_TEMP/trivy-cache-benchmark.tar" trivy
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/trivy-cache-benchmark.tar"
+
+      - name: Benchmark save Trivy cache
+        if: ${{ !cancelled() && steps.trivy_image.outcome == 'success' && steps.trivy_bench_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/trivy-cache-benchmark.tar
+          key: ${{ steps.trivy_bench_cache.outputs.cache-primary-key }}
 
       - name: Upload Layer 2 image report
         if: ${{ always() && steps.trivy_image.outcome == 'success' }}
