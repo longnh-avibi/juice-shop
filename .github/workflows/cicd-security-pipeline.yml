@@ -692,6 +692,7 @@ jobs:
         shell: bash
         env:
           SCANNED_IMAGE_ID: ${{ needs.layer2-image-scan.outputs.image_id }}
+          UAT_URL: http://127.0.0.1:3999
         run: |
           if [[ "$UAT_URL" != 'http://127.0.0.1:3000' || "$UAT_HEALTH_PATH" != /* ]]; then
             echo "::error::Local UAT requires http://127.0.0.1:3000 and a health path beginning with '/'."
