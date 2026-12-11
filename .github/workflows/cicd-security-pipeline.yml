@@ -712,7 +712,7 @@ jobs:
           docker network create "$UAT_NETWORK" >/dev/null
           echo "network_created=true" >> "$GITHUB_OUTPUT"
           docker run -d --name "$UAT_CONTAINER" \
-            --network "$UAT_NETWORK" --network-alias juice-uat-target \
+            --network "$UAT_NETWORK" --network-alias juice-uat-upstream \
             -p 127.0.0.1:3000:3000 "$image_id"
 
           curl_flags=(--silent --output /dev/null --write-out '%{http_code}' --noproxy '*' --connect-timeout 2 --max-time 5)
@@ -730,28 +730,51 @@ jobs:
           echo "::error::UAT readiness failed (health=${health_code:-000}, root=${root_code:-000})."
           exit 1
 
-      - name: Run passive ZAP Web Baseline
-        id: zap_web
-        if: ${{ !cancelled() && steps.uat_ready.outcome == 'success' && (env.LAYER3_SCAN_MODE == 'web' || env.LAYER3_SCAN_MODE == 'both') }}
+      - name: Start read-only UAT traffic audit and redirect fixture
+        id: uat_audit
+        if: ${{ steps.uat_ready.outcome == 'success' }}
         shell: bash
         run: |
+          docker run -d --name "${UAT_CONTAINER}-audit" \
+            --network "$UAT_NETWORK" --network-alias juice-uat-target \
+            --read-only -v "$PWD/.security/uat-audit-fixture.mjs:/qa-audit.mjs:ro" \
+            "$APP_IMAGE" /qa-audit.mjs
+          for attempt in $(seq 1 10); do
+            if docker exec "${UAT_CONTAINER}-audit" /nodejs/bin/node -e \
+              'fetch("http://127.0.0.1:3000/", { signal: AbortSignal.timeout(2000) }).then(async r => { await r.arrayBuffer(); if (!r.ok) process.exitCode = 1 }).catch(() => { process.exitCode = 1 })'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "${UAT_CONTAINER}-audit" >&2 || true
+          echo "::error::UAT audit fixture did not become ready."
+          exit 1
+
+      - name: Run passive ZAP Web Baseline
+        id: zap_web
+        if: ${{ !cancelled() && steps.uat_audit.outcome == 'success' && (env.LAYER3_SCAN_MODE == 'web' || env.LAYER3_SCAN_MODE == 'both') }}
+        shell: bash
+        run: |
+          before=$(docker logs "${UAT_CONTAINER}-audit" | wc -l)
           zap_rc=0
           docker run --rm \
             --network "$UAT_NETWORK" \
             -v "$REPORT_DIR/web:/zap/wrk:rw" \
             "$ZAP_IMAGE" zap-baseline.py \
-            -t "$ZAP_TARGET_URL" \
+            -t "$ZAP_TARGET_URL/_qa/redirect" \
             -m 1 -T 5 \
             -z "-silent -config spider.postform=false -config spider.processform=false" \
             -r zap-baseline-report.html \
             -J zap-baseline-report.json || zap_rc=$?
+          docker logs "${UAT_CONTAINER}-audit" | tail -n "+$((before + 1))" > "$REPORT_DIR/web/uat-requests.jsonl"
           echo "zap_rc=$zap_rc" >> "$GITHUB_OUTPUT"
 
       - name: Run passive ZAP OpenAPI scan on approved GET routes
         id: zap_api
-        if: ${{ !cancelled() && steps.uat_ready.outcome == 'success' && (env.LAYER3_SCAN_MODE == 'openapi' || env.LAYER3_SCAN_MODE == 'both') }}
+        if: ${{ !cancelled() && steps.uat_audit.outcome == 'success' && (env.LAYER3_SCAN_MODE == 'openapi' || env.LAYER3_SCAN_MODE == 'both') }}
         shell: bash
         run: |
+          before=$(docker logs "${UAT_CONTAINER}-audit" | wc -l)
           zap_rc=0
           docker run --rm \
             --network "$UAT_NETWORK" \
@@ -761,6 +784,7 @@ jobs:
             -z "-silent" \
             -r zap-openapi-report.html \
             -J zap-openapi-report.json || zap_rc=$?
+          docker logs "${UAT_CONTAINER}-audit" | tail -n "+$((before + 1))" > "$REPORT_DIR/api/uat-requests.jsonl"
           echo "zap_rc=$zap_rc" >> "$GITHUB_OUTPUT"
 
       - name: Verify HTTP readiness after ZAP scans
@@ -837,10 +861,45 @@ jobs:
           done
           exit "$validation_rc"
 
+      - name: Verify HTTP header alerts and zero POST requests
+        if: ${{ !cancelled() && steps.uat_audit.outcome == 'success' }}
+        shell: bash
+        run: |
+          check_requests() {
+            local scan=$1 path=$2 status=$3
+            jq -es --arg path "$path" --argjson status "$status" '
+              length > 0 and all(.[]; (.method | type) == "string" and .method != "POST")
+              and any(.[]; .method == "GET" and .path == $path and .status == $status)
+            ' "$REPORT_DIR/$scan/uat-requests.jsonl" >/dev/null
+            printf '%s: %s requests, POST=0\n' "$scan" "$(wc -l < "$REPORT_DIR/$scan/uat-requests.jsonl")" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [[ "$LAYER3_SCAN_MODE" == web || "$LAYER3_SCAN_MODE" == both ]]; then
+            check_requests web / 200
+            jq -es 'any(.[]; .method == "GET" and .path == "/_qa/redirect" and .status == 302)' \
+              "$REPORT_DIR/web/uat-requests.jsonl" >/dev/null
+            jq -e --arg origin "$ZAP_TARGET_URL" '
+              def finding($rule; $uri):
+                any(.site[].alerts[]?; (.pluginid | tostring) == $rule
+                  and any(.instances[]?; .uri == $uri and .method == "GET"));
+              finding("10038"; $origin + "/") and finding("10037"; $origin + "/_qa/redirect")
+            ' "$REPORT_DIR/web/zap-baseline-report.json" >/dev/null
+            grep -Fqi 'Content Security Policy (CSP) Header Not Set' "$REPORT_DIR/web/zap-baseline-report.html"
+            grep -Fqi 'X-Powered-By' "$REPORT_DIR/web/zap-baseline-report.html"
+            echo 'Web header alerts confirmed: CSP (10038) on GET / (200), X-Powered-By (10037) on GET /_qa/redirect (302).' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "$LAYER3_SCAN_MODE" == openapi || "$LAYER3_SCAN_MODE" == both ]]; then
+            check_requests api /rest/admin/application-version 200
+          fi
+
       - name: Stop UAT and remove Docker network
         if: ${{ always() && steps.uat_ready.outputs.network_created == 'true' }}
         shell: bash
         run: |
+          if docker container inspect "${UAT_CONTAINER}-audit" >/dev/null 2>&1; then
+            docker rm -f "${UAT_CONTAINER}-audit" >/dev/null
+          fi
           if docker container inspect "$UAT_CONTAINER" >/dev/null 2>&1; then
             docker rm -f "$UAT_CONTAINER" >/dev/null
           fi
@@ -854,6 +913,7 @@ jobs:
           path: |
             ${{ env.REPORT_DIR }}/web/zap-baseline-report.html
             ${{ env.REPORT_DIR }}/web/zap-baseline-report.json
+            ${{ env.REPORT_DIR }}/web/uat-requests.jsonl
           retention-days: 30
           if-no-files-found: error
 
@@ -865,6 +925,7 @@ jobs:
           path: |
             ${{ env.REPORT_DIR }}/api/zap-openapi-report.html
             ${{ env.REPORT_DIR }}/api/zap-openapi-report.json
+            ${{ env.REPORT_DIR }}/api/uat-requests.jsonl
           retention-days: 30
           if-no-files-found: error
 
